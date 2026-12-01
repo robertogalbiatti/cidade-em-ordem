@@ -23,6 +23,18 @@ function parseDate(dateString) {
   return date;
 }
 
+function parseMonthYear(monthYear) {
+  if (!monthYear) return null;
+
+  const [month, year] = monthYear.split('/').map(Number);
+
+  if (!month || !year || month < 1 || month > 12) {
+    return null;
+  }
+
+  return new Date(Date.UTC(year, month - 1, 1));
+}
+
 const app = express();
 
 const PORT = 3000;
@@ -102,39 +114,187 @@ app.get('/api/public-works', async (req, res) => {
           submissionDate: cells.eq(3).text().trim()
         });
       });
-      const normalizedProgress = progress.map((item) => ({
-        ...item,
-        accumulatedValueNumber: Number(
-          item.accumulatedValue
-            .replace('R$', '')
-            .trim()
-            .replace(/\./g, '')
-            .replace(',', '.')
-        ),
-        executedPercentageNumber: Number(
-          item.executedPercentage.replace('%', '').replace(',', '.')
-        )
-      }));
-      console.log('Validando histórico:', title);
+      const normalizedProgress = progress.map((item) => {
+        const accumulatedValueText = item.accumulatedValue
+          .replace('R$', '')
+          .trim();
+
+        const executedPercentageText = item.executedPercentage
+          .replace('%', '')
+          .trim();
+
+        return {
+          ...item,
+
+          accumulatedValueNumber: accumulatedValueText
+            ? Number(
+              accumulatedValueText
+                .replace(/\./g, '')
+                .replace(',', '.')
+            )
+            : null,
+
+          executedPercentageNumber: executedPercentageText
+            ? Number(executedPercentageText.replace(',', '.'))
+            : null
+        };
+      });
+
+
+      const progressWarnings = [];
+
       for (let i = 1; i < normalizedProgress.length; i++) {
         const previous = normalizedProgress[i - 1];
         const current = normalizedProgress[i];
 
+        // 1. Cálculos das variações
+        const hasValidPercentages =
+          Number.isFinite(previous.executedPercentageNumber) &&
+          Number.isFinite(current.executedPercentageNumber);
+
+        const hasValidFinancialValues =
+          Number.isFinite(previous.accumulatedValueNumber) &&
+          Number.isFinite(current.accumulatedValueNumber);
+
+        const percentageChange = hasValidPercentages
+          ? Number((
+            current.executedPercentageNumber -
+            previous.executedPercentageNumber
+          ).toFixed(2))
+          : null;
+
+        const percentageChangeRelative =
+          hasValidPercentages &&
+            previous.executedPercentageNumber !== 0
+            ? Number(
+              (
+                (percentageChange /
+                  previous.executedPercentageNumber) * 100
+              ).toFixed(2)
+            )
+            : null;
+
+        const financialChange = hasValidFinancialValues
+          ? Number((current.accumulatedValueNumber -
+            previous.accumulatedValueNumber
+          ).toFixed(2))
+          : null;
+
+        const financialChangePercentage =
+          hasValidFinancialValues &&
+            previous.accumulatedValueNumber !== 0
+            ? Number(
+              ((financialChange / previous.accumulatedValueNumber) * 100)
+                .toFixed(2)
+            )
+            : null;
+
+        // 2. Verifica ordem cronológica do histórico
+        const previousMonth = parseMonthYear(previous.month);
+        const currentMonth = parseMonthYear(current.month);
+
         if (
-          current.executedPercentageNumber <
-          previous.executedPercentageNumber
+          previousMonth &&
+          currentMonth &&
+          currentMonth < previousMonth
         ) {
-          console.warn('Redução no percentual de execução:', {
+          console.warn('Histórico fora de ordem:', {
+            title,
+            previousMonth: previous.month,
+            currentMonth: current.month
+          });
+        }
+
+        // 3. Verifica redução no percentual de execução
+        if (
+          hasValidPercentages &&
+          percentageChange < 0
+        ) {
+          progressWarnings.push({
+            type: 'percentage-decrease',
             title,
             previousMonth: previous.month,
             previousPercentage: previous.executedPercentageNumber,
             currentMonth: current.month,
-            currentPercentage: current.executedPercentageNumber
+            currentPercentage: current.executedPercentageNumber,
+            percentageChange,
+            percentageChangeRelative,
+          });
+        }
+
+        // 4. Verifica redução no valor acumulado
+        if (
+          hasValidFinancialValues &&
+          financialChange < 0
+        ) {
+          progressWarnings.push({
+            type: 'accumulated-value-decrease',
+            title,
+            previousMonth: previous.month,
+            previousValue: previous.accumulatedValueNumber,
+            currentMonth: current.month,
+            currentValue: current.accumulatedValueNumber,
+            financialChange,
+            financialChangePercentage
+          });
+        }
+
+        // 5. Verifica divergência entre execução física e financeira
+        if (
+          hasValidPercentages &&
+          hasValidFinancialValues &&
+          percentageChange * financialChange < 0
+        ) {
+          progressWarnings.push({
+            type: 'progress-financial-inconsistency',
+            title,
+            previousMonth: previous.month,
+            previousPercentage: previous.executedPercentageNumber,
+            currentMonth: current.month,
+            currentPercentage: current.executedPercentageNumber,
+            previousValue: previous.accumulatedValueNumber,
+            currentValue: current.accumulatedValueNumber,
+            percentageChange,
+            financialChange,
+            financialChangePercentage,
+            percentageChangeRelative
           });
         }
       }
 
-      const latestProgress = normalizedProgress.at(-1) ?? null;
+
+      const latestProgress = normalizedProgress.reduce(
+        (latest, current) => {
+          if (!latest) return current;
+
+          const latestMonth = parseMonthYear(latest.month);
+          const currentMonth = parseMonthYear(current.month);
+
+          if (!latestMonth || !currentMonth) {
+            return latest;
+          }
+
+          if (currentMonth > latestMonth) {
+            return current;
+          }
+
+          if (currentMonth.getTime() === latestMonth.getTime()) {
+            const latestSubmission = parseDate(latest.submissionDate);
+            const currentSubmission = parseDate(current.submissionDate);
+
+            if (
+              latestSubmission &&
+              currentSubmission &&
+              currentSubmission > latestSubmission
+            ) {
+              return current;
+            }
+          }
+
+          return latest;
+        },
+        null
+      );
 
       const lastUpdatedAt = latestProgress?.submissionDate ?? null;
 
@@ -142,7 +302,8 @@ app.get('/api/public-works', async (req, res) => {
 
       const invalidProgress = normalizedProgress.filter(
         (item) =>
-          Number.isNaN(item.executedPercentageNumber) ||
+          item.executedPercentageNumber === null ||
+          !Number.isFinite(item.executedPercentageNumber) ||
           item.executedPercentageNumber < 0 ||
           item.executedPercentageNumber > 100
       );
@@ -151,6 +312,20 @@ app.get('/api/public-works', async (req, res) => {
         console.warn('Percentuais de execução inválidos:', {
           title,
           invalidProgress
+        });
+      }
+
+      const invalidAccumulatedValues = normalizedProgress.filter(
+        (item) =>
+          item.accumulatedValueNumber === null ||
+          !Number.isFinite(item.accumulatedValueNumber) ||
+          item.accumulatedValueNumber < 0
+      );
+
+      if (invalidAccumulatedValues.length > 0) {
+        console.warn('Valores acumulados inválidos:', {
+          title,
+          invalidAccumulatedValues
         });
       }
 
@@ -215,7 +390,8 @@ app.get('/api/public-works', async (req, res) => {
         lastUpdatedAt,
         executionStatus,
         updateStatus,
-        daysSinceUpdate
+        daysSinceUpdate,
+        progressWarnings
       });
     });
 
