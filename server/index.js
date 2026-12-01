@@ -2,6 +2,27 @@
 const express = require('express');
 const cheerio = require('cheerio');
 
+function parseDate(dateString) {
+  if (!dateString) return null;
+
+  const [day, month, year] = dateString.split('/').map(Number);
+
+  if (!day || !month || !year) return null;
+
+  const timestamp = Date.UTC(year, month - 1, day);
+  const date = new Date(timestamp);
+
+  if (
+    date.getUTCDate() !== day ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCFullYear() !== year
+  ) {
+    return null;
+  }
+
+  return date;
+}
+
 const app = express();
 
 const PORT = 3000;
@@ -47,6 +68,21 @@ app.get('/api/public-works', async (req, res) => {
         .text()
         .trim();
 
+      const invalidDates = [
+        { field: 'startDate', value: startDate },
+        { field: 'deliveryDate', value: deliveryDate },
+        { field: 'updatedDeliveryDate', value: updatedDeliveryDate }
+      ].filter(
+        (item) => item.value && !parseDate(item.value)
+      );
+
+      if (invalidDates.length > 0) {
+        console.warn('Datas inválidas encontradas:', {
+          title,
+          invalidDates
+        });
+      }
+
       const progress = [];
 
       rows.each((rowIndex, row) => {
@@ -79,18 +115,49 @@ app.get('/api/public-works', async (req, res) => {
           item.executedPercentage.replace('%', '').replace(',', '.')
         )
       }));
+      console.log('Validando histórico:', title);
+      for (let i = 1; i < normalizedProgress.length; i++) {
+        const previous = normalizedProgress[i - 1];
+        const current = normalizedProgress[i];
+
+        if (
+          current.executedPercentageNumber <
+          previous.executedPercentageNumber
+        ) {
+          console.warn('Redução no percentual de execução:', {
+            title,
+            previousMonth: previous.month,
+            previousPercentage: previous.executedPercentageNumber,
+            currentMonth: current.month,
+            currentPercentage: current.executedPercentageNumber
+          });
+        }
+      }
 
       const latestProgress = normalizedProgress.at(-1) ?? null;
 
       const lastUpdatedAt = latestProgress?.submissionDate ?? null;
 
+      const lastUpdatedDate = parseDate(lastUpdatedAt);
+
+      const invalidProgress = normalizedProgress.filter(
+        (item) =>
+          Number.isNaN(item.executedPercentageNumber) ||
+          item.executedPercentageNumber < 0 ||
+          item.executedPercentageNumber > 100
+      );
+
+      if (invalidProgress.length > 0) {
+        console.warn('Percentuais de execução inválidos:', {
+          title,
+          invalidProgress
+        });
+      }
+
       let updateStatus = 'Sem histórico';
       let daysSinceUpdate = null;
 
-      if (lastUpdatedAt) {
-        const [day, month, year] = lastUpdatedAt.split('/').map(Number);
-
-        const lastUpdateDate = Date.UTC(year, month - 1, day);
+      if (lastUpdatedDate) {
         const today = new Date();
 
         const todayUTC = Date.UTC(
@@ -98,6 +165,8 @@ app.get('/api/public-works', async (req, res) => {
           today.getMonth(),
           today.getDate()
         );
+
+        const lastUpdateDate = lastUpdatedDate.getTime();
 
         daysSinceUpdate = Math.floor(
           (todayUTC - lastUpdateDate) / (1000 * 60 * 60 * 24)
